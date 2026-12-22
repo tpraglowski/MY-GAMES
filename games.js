@@ -8,15 +8,38 @@ export function extractScratchProjectId(url) {
   return match ? match[1] : null;
 }
 
+// Native games that ship with the site itself: listed without a Firestore document,
+// so publishing one only takes a push. (They can't be deleted from the site.)
+const BUILTIN_GAMES = [
+  {
+    id: 'kapitan-i-zaloga',
+    title: 'Kapitan i załoga',
+    type: 'native',
+    path: 'games/kapitan-i-zaloga/index.html',
+    author: 'Claude',
+    category: 'zrecznosciowa',
+    addedBy: 'claude',
+    addedAt: '2026-12-22T12:00:00.000Z',
+    builtin: true,
+  },
+];
+
 export async function getGames() {
   await authReady;
   const snap = await getDocs(query(gamesCollection, orderBy('addedAt', 'desc')));
-  return snap.docs.map(function (d) {
-    return Object.assign({ id: d.id }, d.data());
-  });
+  return snap.docs
+    .map(function (d) {
+      return Object.assign({ id: d.id }, d.data());
+    })
+    .concat(BUILTIN_GAMES)
+    .sort(function (a, b) {
+      return String(b.addedAt).localeCompare(String(a.addedAt));
+    });
 }
 
 export async function getGameById(id) {
+  const builtin = BUILTIN_GAMES.find((g) => g.id === id);
+  if (builtin) return Object.assign({}, builtin);
   await authReady;
   const snap = await getDoc(doc(db, 'games', id));
   return snap.exists() ? Object.assign({ id: snap.id }, snap.data()) : null;

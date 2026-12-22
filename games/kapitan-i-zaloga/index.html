@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Kapitan i załoga</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0e1424; overflow: hidden; font-family: "Trebuchet MS", "Segoe UI", sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+window.addEventListener('error', function (e) {
+  var d = document.createElement('pre');
+  d.style.cssText = 'position:fixed;inset:0;margin:0;padding:1rem;background:#1a0f12;color:#ff9aa8;font:13px/1.4 monospace;white-space:pre-wrap;z-index:99';
+  d.textContent = 'Błąd uruchamiania gry:\n\n' + e.message + '\n' + (e.filename || '') + ':' + (e.lineno || '') + '\n\nPrześlij ten tekst, żeby dało się to naprawić.';
+  document.body.appendChild(d);
+});
+</script>
+<script>
+'use strict';
+/* =====================================================================
+   KAPITAN I ZAŁOGA — etap 1: start, lot i lądowanie na jednej trasie.
+   Cała fizyka i balans są w obiekcie CONFIG poniżej.
+   ===================================================================== */
+const CONFIG = {
+  world: { g: 9.81 },
+  plane: {
+    name: 'Dash „Bąbelek”',
+    Vs: 56,                 // prędkość przeciągnięcia (m/s) bez klap, przy kącie natarcia = alphaStall
+    alphaStall: 14,         // kąt natarcia przeciągnięcia (°)
+    alphaDrop: 6,           // na ilu stopniach siła nośna spada do 35% po przeciągnięciu
+    flapMul: [1, 1.2, 1.42, 1.65],        // mnożnik siły nośnej klap 0..3
+    flapDrag: [0, 0.006, 0.015, 0.03],    // dodatkowy opór klap
+    flapMaxSpeed: [999, 115, 100, 88],    // max prędkość z wypuszczonymi klapami (m/s)
+    gearDrag: 0.03, gearMaxSpeed: 118, gearTime: 3,
+    cd0: 0.02, kInd: 0.05, airbrakeCd: 0.05,
+    thrustAccel: 3.1, thrustSpeedLoss: 0.35, spool: 0.45,   // przyspieszenie przy pełnym ciągu, spadek z prędkością, szybkość reakcji
+    pitchRate: 9, pitchMin: -22, pitchMax: 24, elevatorV: 48, stallNoseDrop: 5,
+    groundPitchMax: 13, tailStrike: 11, rollFriction: 0.03, brakeDecel: 0.42, grassFriction: 0.18,
+    fuelCap: 2400, fuelBurnFull: 5.2, fuelBurnIdle: 0.6    // kg, kg/s
+  },
+  route: { name: 'Pierogowo → Zatoka Mew', length: 56000, cruiseAlt: 1200, cruiseSpeed: 155, approachSpeed: 68,
+           runwayLen: 2200, startX: 120, hayGap: 150 },
+  ap: { maxClimbVS: 14, maxDescVS: 9, altGain: 0.07, minAlt: 250, altStep: 100, thetaRate: 4 },
+  landing: { greaser: 1.2, good: 2.6, firm: 4.2, hard: 6.0, crash: 8.0, bounceSink: 3.4, noseDown: -1.0, noseCrash: -4.5, maxPitch: 13 },
+  difficulty: {
+    calm:    { name: 'Spokojny lot', desc: 'Większa tolerancja, mniej paliwa.', stallBonus: 3, landingTol: 1.4, fuelMul: 0.75, comfortMul: 0.7, price: 1.0 },
+    normal:  { name: 'Normalny', desc: 'Jak w prawdziwym życiu (prawie).', stallBonus: 0, landingTol: 1.0, fuelMul: 1, comfortMul: 1, price: 1.3 },
+    captain: { name: 'Kapitan', desc: 'Mała tolerancja i apetyt na paliwo.', stallBonus: -1.5, landingTol: 0.7, fuelMul: 1.15, comfortMul: 1.4, price: 1.8 }
+  },
+  econ: { base: 900, starBonus: 350, comfortBonus: 500, fuelCostPerKg: 0.35 },
+  timeWarp: 4
+};
+
+/* ---------- narzędzia ---------- */
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const TAU = Math.PI * 2, DEG = Math.PI / 180;
+const INK = '#1d2433';
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 800, H = 600, DPR = 1;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  // w małym oknie (np. ramka na stronie z grami) rysujemy większy „wirtualny” ekran i go pomniejszamy
+  const k = Math.max(0.2, Math.min(1, window.innerWidth / 1100, window.innerHeight / 760));
+  W = window.innerWidth / k; H = window.innerHeight / k;
+  cv.width = Math.round(window.innerWidth * DPR); cv.height = Math.round(window.innerHeight * DPR);
+  scaleX = scaleY = k;
+}
+let scaleX = 1, scaleY = 1;
+window.addEventListener('resize', resize); resize();
+
+/* ---------- zapis ---------- */
+const SAVE_KEY = 'kapitan_i_zaloga_v1';
+let save = { flights: 0, money: 0, rep: 0, bestScore: 0, best: 'normal', diff: 'normal', tutorialDone: false, stars: 0 };
+try { const raw = localStorage.getItem(SAVE_KEY); if (raw) save = Object.assign(save, JSON.parse(raw)); } catch (e) { /* brak zapisu */ }
+function writeSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { /* ignore */ } }
+
+/* ---------- stan gry ---------- */
+let mode = 'menu';          // 'menu' | 'flight' | 'summary'
+let focus = 'cockpit';      // 'cockpit' | 'cabin'
+let diffKey = CONFIG.difficulty[save.diff] ? save.diff : 'normal';
+let paused = false, warp = 1, muted = false, clockT = 0;
+const keys = {}, pressed = {};
+const P = {};               // samolot
+const S = { toasts: [], steward: { x: -300, dir: 1, walk: 0 }, cart: { x: -420, v: 0 }, doorOpen: 0, parts: [], hay: 0, endTimer: 0, summary: null, comfort: 1, discomfort: 0, alarms: {}, lastAlarm: 0 };
+const dcfg = () => CONFIG.difficulty[diffKey];
+const stallSpeed = (flaps) => CONFIG.plane.Vs / Math.sqrt(CONFIG.plane.flapMul[flaps]);
+const startRunway = () => [0, CONFIG.route.runwayLen];
+const destRunway = () => [CONFIG.route.length, CONFIG.route.length + CONFIG.route.runwayLen];
+const onRunway = (x) => { const a = startRunway(), b = destRunway(); return (x >= a[0] && x <= a[1]) || (x >= b[0] && x <= b[1]); };
+
+function resetFlight() {
+  const c = CONFIG.plane, d = dcfg();
+  Object.assign(P, {
+    x: CONFIG.route.startX, h: 0, V: 0, gamma: 0, theta: 0, thrust: 0, thrustCmd: 0, flaps: 2, gearPos: 1, gearCmd: 1,
+    brake: false, onGround: true, airborneOnce: false, stalled: false, engineOut: false, fuel: c.fuelCap, fuel0: c.fuelCap,
+    ap: { on: false, alt: CONFIG.route.cruiseAlt }, t: 0, vs: 0, load: 1, pitchRate: 0, lastDrag: 0, touch: null, bounces: 0,
+    crashed: null, done: false, rollStopped: false, alpha: 0, maxAlt: 0, tailStrikes: 0, overspeedFlaps: 0
+  });
+  Object.assign(S, { toasts: [], parts: [], hay: 0, endTimer: 0, summary: null, comfort: 1, discomfort: 0, alarms: {}, lastAlarm: 0 });
+  S.steward.x = -300; S.cart.x = -420; S.cart.v = 0; S.doorOpen = 0;
+  warp = 1; focus = 'cockpit'; paused = false;
+  toast('Pas startowy: ' + CONFIG.route.name + '. Powodzenia, kapitanie!', 'info', 4);
+}
+function toast(text, kind, dur) { S.toasts.push({ text, kind: kind || 'info', t: dur || 3, max: dur || 3 }); if (S.toasts.length > 4) S.toasts.shift(); }
+
+/* ---------- dźwięk (Web Audio) ---------- */
+const AU = { ctx: null };
+function audioInit() {
+  if (AU.ctx) return;
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  const a = AU.ctx = new AC();
+  AU.master = a.createGain(); AU.master.gain.value = muted ? 0 : 0.5; AU.master.connect(a.destination);
+  AU.engGain = a.createGain(); AU.engGain.gain.value = 0;
+  AU.lp = a.createBiquadFilter(); AU.lp.type = 'lowpass'; AU.lp.frequency.value = 420;
+  AU.o1 = a.createOscillator(); AU.o1.type = 'sawtooth'; AU.o2 = a.createOscillator(); AU.o2.type = 'square';
+  AU.o1.connect(AU.lp); AU.o2.connect(AU.lp); AU.lp.connect(AU.engGain); AU.engGain.connect(AU.master);
+  AU.o1.start(); AU.o2.start();
+  const buf = a.createBuffer(1, a.sampleRate * 2, a.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  AU.noiseBuf = buf;
+  AU.wind = a.createBufferSource(); AU.wind.buffer = buf; AU.wind.loop = true;
+  AU.windBp = a.createBiquadFilter(); AU.windBp.type = 'bandpass'; AU.windBp.frequency.value = 700; AU.windBp.Q.value = 0.6;
+  AU.windGain = a.createGain(); AU.windGain.gain.value = 0;
+  AU.wind.connect(AU.windBp); AU.windBp.connect(AU.windGain); AU.windGain.connect(AU.master); AU.wind.start();
+}
+function audioUpdate() {
+  if (!AU.ctx || mode !== 'flight') { if (AU.ctx) { AU.engGain.gain.value = 0; AU.windGain.gain.value = 0; } return; }
+  const t = AU.ctx.currentTime, th = P.thrust, V = P.V;
+  AU.o1.frequency.setTargetAtTime(48 + th * 70 + V * 0.12, t, 0.1);
+  AU.o2.frequency.setTargetAtTime(24 + th * 35 + V * 0.06, t, 0.1);
+  AU.lp.frequency.setTargetAtTime(260 + th * 600, t, 0.1);
+  AU.engGain.gain.setTargetAtTime(P.engineOut ? 0 : 0.05 + th * 0.12, t, 0.1);
+  AU.windGain.gain.setTargetAtTime(clamp(V / 220, 0, 1) * 0.12 + (P.stalled ? 0.1 : 0), t, 0.15);
+  AU.windBp.frequency.setTargetAtTime(400 + V * 5, t, 0.2);
+}
+function tone(freq, dur, type, vol, delay) {
+  if (!AU.ctx || muted) return;
+  const a = AU.ctx, t0 = a.currentTime + (delay || 0), o = a.createOscillator(), g = a.createGain();
+  o.type = type || 'sine'; o.frequency.value = freq; g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(AU.master); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function thump(vol, dur) {
+  if (!AU.ctx || muted) return;
+  const a = AU.ctx, s = a.createBufferSource(), f = a.createBiquadFilter(), g = a.createGain();
+  s.buffer = AU.noiseBuf; f.type = 'lowpass'; f.frequency.value = 220; g.gain.setValueAtTime(vol || 0.5, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + (dur || 0.35)); s.connect(f); f.connect(g); g.connect(AU.master); s.start(); s.stop(a.currentTime + (dur || 0.35) + 0.1);
+}
+const gong = () => { tone(784, 0.5, 'triangle', 0.25); tone(587, 0.7, 'triangle', 0.25, 0.28); };
+const alarmBeep = (hi) => { tone(hi ? 880 : 660, 0.16, 'square', 0.12); tone(hi ? 660 : 880, 0.16, 'square', 0.12, 0.18); };
+
+/* ---------- wejście ---------- */
+const GAME_KEYS = ['Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+window.addEventListener('keydown', (e) => {
+  if (GAME_KEYS.indexOf(e.code) >= 0) e.preventDefault();
+  audioInit();
+  if (!e.repeat || e.code === 'ArrowUp' || e.code === 'ArrowDown') pressed[e.code] = true;
+  keys[e.code] = true;
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+cv.addEventListener('pointerdown', (e) => {
+  audioInit(); cv.focus();
+  const r = cv.getBoundingClientRect(), mx = (e.clientX - r.left) / scaleX, my = (e.clientY - r.top) / scaleY;
+  for (const b of UI.buttons) if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) { b.fn(); return; }
+});
+const UI = { buttons: [] };
+function button(x, y, w, h, label, fn, primary) {
+  UI.buttons.push({ x, y, w, h, fn });
+  ctx.save();
+  roundRect(x, y, w, h, 14); ctx.fillStyle = primary ? '#ffd23f' : '#fff7e0'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = INK; ctx.stroke();
+  txt(label, x + w / 2, y + h / 2 + 1, Math.min(22, h * 0.42), INK, 'center', null, 'middle');
+  ctx.restore();
+}
+
+/* ---------- fizyka lotu ---------- */
+function liftCoeff(alpha) {   // normalizowany wzgl. przeciągnięcia (1 = maksimum bez klap)
+  const as = CONFIG.plane.alphaStall + dcfg().stallBonus;
+  if (alpha <= as) return Math.max(alpha / as, -0.4);
+  return Math.max(0.35, 1 - (alpha - as) / CONFIG.plane.alphaDrop * 0.65);
+}
+
+function physics(dt) {
+  const c = CONFIG.plane, g = CONFIG.world.g, d = dcfg();
+  P.t += dt;
+  if (P.crashed || P.done) { return; }
+  // --- ciąg i paliwo ---
+  if (P.fuel <= 0 && !P.engineOut) { P.engineOut = true; P.thrustCmd = 0; toast('Silniki stanęły — brak paliwa! Szybujemy…', 'bad', 5); alarmBeep(true); }
+  if (P.engineOut) P.thrustCmd = 0;
+  P.thrust += clamp(P.thrustCmd - P.thrust, -c.spool * dt, c.spool * dt);
+  if (!P.engineOut) P.fuel = Math.max(0, P.fuel - (c.fuelBurnIdle + (c.fuelBurnFull - c.fuelBurnIdle) * P.thrust) * d.fuelMul * dt);
+  // --- podwozie ---
+  P.gearPos += clamp(P.gearCmd - P.gearPos, -dt / c.gearTime, dt / c.gearTime);
+  const V = Math.max(P.V, 1), q = (V / c.Vs) * (V / c.Vs), fm = c.flapMul[P.flaps];
+  // --- sterowanie (ręczne albo autopilot) ---
+  const elev = Math.min(1, (V / c.elevatorV) * (V / c.elevatorV));
+  let pitchIn = 0;
+  if (focus === 'cockpit' && mode === 'flight') { if (keys.KeyS) pitchIn += 1; if (keys.KeyW) pitchIn -= 1; }
+  const prevTheta = P.theta;
+  if (pitchIn !== 0 && P.ap.on) { P.ap.on = false; toast('Autopilot wyłączony (ręczne sterowanie)', 'info', 2.5); }
+  if (P.ap.on) autopilot(dt, V, fm);
+  else if (pitchIn !== 0) P.theta += pitchIn * c.pitchRate * elev * dt;
+  if (P.onGround) P.theta = clamp(P.theta, 0, c.groundPitchMax);
+  else P.theta = clamp(P.theta, c.pitchMin, c.pitchMax);
+  // --- aerodynamika ---
+  const alpha = P.theta - P.gamma / DEG; P.alpha = alpha;
+  const cl = liftCoeff(alpha) * fm;
+  const as = c.alphaStall + d.stallBonus;
+  const stalled = !P.onGround && alpha > as + 0.6 && V > 15;
+  if (stalled && !P.stalled && P.t - (P.stallToastT || -9) > 4) { P.stallToastT = P.t; toast('PRZECIĄGNIĘCIE! Oddaj stery (W) i dodaj ciągu.', 'bad', 3); }
+  P.stalled = stalled;
+  if (stalled) { P.theta -= c.stallNoseDrop * dt; if (P.ap.on) { P.ap.on = false; toast('Autopilot wyłączony: przeciągnięcie', 'bad', 3); } }
+  const lift = g * q * cl;
+  const cd = c.cd0 + c.kInd * cl * cl + c.flapDrag[P.flaps] + c.gearDrag * P.gearPos + (focus === 'cockpit' && keys.Space && !P.onGround ? c.airbrakeCd : 0);
+  const drag = g * q * cd; P.lastDrag = drag;
+  const thrustA = c.thrustAccel * P.thrust * (1 - c.thrustSpeedLoss * Math.min(V / 200, 1));
+  // --- ruch ---
+  if (P.onGround) {
+    const onRw = onRunway(P.x);
+    let grip = Math.max(0, 1 - lift / g);
+    if (P.touch) grip = Math.max(grip, 0.75);   // po przyziemieniu spoilery zrzucają siłę nośną
+    let roll = (onRw ? c.rollFriction : c.grassFriction) * g * grip;
+    if (focus === 'cockpit' && keys.Space) roll += c.brakeDecel * g * grip;
+    P.brake = !!(focus === 'cockpit' && keys.Space);
+    P.V = Math.max(0, P.V + (thrustA - drag - roll) * dt);
+    P.x += P.V * dt; P.h = 0; P.gamma = 0;
+    if (P.V < 40 && P.theta > 0) P.theta = Math.max(0, P.theta - 8 * dt);
+    if (P.touch && !(focus === 'cockpit' && keys.KeyS)) P.theta = Math.max(0, P.theta - 5 * dt);   // koło przednie opada
+    if (P.theta > c.tailStrike) { if (!P.tailLatch) { P.tailStrikes++; P.tailLatch = true; toast('Haczysz ogonem o pas! Nie przesadzaj z S.', 'bad', 2.5); thump(0.3, 0.2); sparks(P.x - 80); } } else P.tailLatch = false;
+    if (lift > g && P.theta > 0.5 && P.gearPos > 0.2 && !P.touch) { P.onGround = false; P.airborneOnce = true; P.gamma = 0.01; toast('Jesteśmy w powietrzu!', 'good', 2.5); gong(); }
+    // koniec pasa
+    const rwEnd = P.x > startRunway()[1] ? destRunway()[1] : startRunway()[1];
+    if (P.x > rwEnd + CONFIG.route.hayGap && P.V > 6) crash('hay');
+    else if (P.x > rwEnd && !onRunway(P.x) && P.V > 1) { /* po pasie: trawa hamuje mocniej, widać stóg */ }
+    if (P.airborneOnce && P.V < 1.5 && !P.done) rolloutDone();
+  } else {
+    P.V = Math.max(5, P.V + (thrustA - drag - g * Math.sin(P.gamma)) * dt);
+    P.gamma = clamp(P.gamma + ((lift - g * Math.cos(P.gamma)) / V) * dt, -1.2, 1.2);
+    P.x += V * Math.cos(P.gamma) * dt; P.h += V * Math.sin(P.gamma) * dt;
+    P.maxAlt = Math.max(P.maxAlt, P.h);
+    if (P.h <= 0) touchdown();
+  }
+  // --- wskaźniki ---
+  const vsNow = P.onGround ? 0 : P.V * Math.sin(P.gamma);
+  P.vs = lerp(P.vs, vsNow, Math.min(1, dt * 4));
+  P.load = P.onGround ? 1 : clamp(lift / g, -1, 3.5);
+  P.pitchRate = (P.theta - prevTheta) / Math.max(dt, 1e-4);
+  // --- ostrzeżenia ---
+  if (P.flaps > 0 && P.V > c.flapMaxSpeed[P.flaps] + 4 && !P.onGround) { P.overspeedFlaps += dt; if (P.overspeedFlaps > 3) { P.flaps--; P.overspeedFlaps = 0; toast('Klapy same się schowały — za duża prędkość!', 'bad', 3); } } else P.overspeedFlaps = 0;
+  if (P.gearPos > 0.1 && P.V > c.gearMaxSpeed + 10 && !P.onGround) { P.gearPos = Math.max(0, P.gearPos - dt); }
+}
+
+function autopilot(dt, V, fm) {
+  const c = CONFIG.plane, A = CONFIG.ap, R = CONFIG.route;
+  if (P.onGround || P.h < A.minAlt - 60 || P.engineOut && false) { P.ap.on = false; toast('Autopilot wyłączył się (za nisko)', 'info', 2.5); return; }
+  const vMin = 1.28 * stallSpeed(P.flaps);
+  let vsCmd = clamp((P.ap.alt - P.h) * A.altGain, -A.maxDescVS, A.maxClimbVS);
+  if (vsCmd > 0) vsCmd = Math.min(vsCmd, clamp((V - vMin) * 0.6, 0, A.maxClimbVS));
+  const gDes = Math.asin(clamp(vsCmd / V, -0.4, 0.4));
+  const as = c.alphaStall + dcfg().stallBonus;
+  const trim = as * (c.Vs / V) * (c.Vs / V) / fm;
+  const thetaT = gDes / DEG + Math.min(trim, as * 0.85);
+  P.theta += clamp((thetaT - P.theta) * 1.2, -A.thetaRate, A.thetaRate) * dt;
+  const Vt = lerp(R.approachSpeed, R.cruiseSpeed, clamp((P.h - 300) / 600, 0, 1));
+  const need = (P.lastDrag + CONFIG.world.g * Math.sin(P.gamma)) / (c.thrustAccel * (1 - c.thrustSpeedLoss * Math.min(V / 200, 1)));
+  P.thrustCmd = clamp(lerp(P.thrustCmd, need + (Vt - V) * 0.04, Math.min(1, dt * 1.5)), 0, 1);
+}
+
+function touchdown() {
+  const L = CONFIG.landing, d = dcfg(), sink = -P.V * Math.sin(P.gamma);
+  const onRw = onRunway(P.x), gearDown = P.gearPos > 0.9;
+  P.touch = { sink: Math.max(0, sink), pitch: P.theta, V: P.V, x: P.x, gear: gearDown, onRw, flaps: P.flaps, thr: P.x >= CONFIG.route.length ? P.x - CONFIG.route.length : P.x };
+  P.h = 0;
+  if (!gearDown) return crash('belly');
+  if (sink > L.crash * d.landingTol + 1) return crash('hard');
+  if (P.theta < L.noseCrash) return crash('nose');
+  if (sink > L.bounceSink * d.landingTol && P.bounces < 2) {   // odbicie
+    P.bounces++; P.gamma = Math.asin(clamp(0.28 * sink / Math.max(P.V, 20), 0, 0.2)); P.h = 0.05;
+    toast('Odbicie! Trzymaj nos.', 'bad', 2); thump(0.6, 0.4); S.discomfort += 0.12 * d.comfortMul; fear(0.5); return;
+  }
+  P.onGround = true; P.gamma = 0; P.airborneOnce = true;
+  thump(clamp(0.25 + sink * 0.1, 0.25, 0.8), 0.45); sparks(P.x);
+  fear(clamp((sink - 2) * 0.25, 0, 1));
+  if (sink > L.firm * d.landingTol) { toast('Twarde lądowanie! Pasażerowie krzyczą.', 'bad', 3); S.discomfort += 0.2 * d.comfortMul; }
+  else if (sink < L.greaser) toast('Miękko jak puch!', 'good', 3); else toast('Lądowanie poprawne. Teraz hamuj (spacja)!', 'good', 3);
+  if (!onRw) toast('Uwaga — to nie jest pas! Pole kapusty hamuje mocno…', 'bad', 3);
+}
+
+function sparks(x) { for (let i = 0; i < 10; i++) S.parts.push({ x: x + (Math.random() - 0.5) * 40, y: 0, vx: -30 - Math.random() * 120, vy: 20 + Math.random() * 50, t: 0, life: 0.6 + Math.random() * 0.4, c: '#ffcf3f' }); }
+function fear(v) { S.fearNow = Math.max(S.fearNow || 0, v); }
+
+function crash(kind) {
+  if (P.crashed) return;
+  P.crashed = kind; P.V = Math.min(P.V, 25); S.endTimer = 0; thump(0.9, 0.9); tone(120, 0.6, 'sawtooth', 0.2);
+  for (let i = 0; i < 40; i++) S.parts.push({ x: P.x, y: 0, vx: -80 + Math.random() * 160, vy: 40 + Math.random() * 160, t: 0, life: 1.2 + Math.random(), c: kind === 'hay' ? '#f2d14b' : '#ffb347' });
+}
+function rolloutDone() {
+  if (P.done) return;
+  P.done = true; S.endTimer = 0; P.rollStopped = true;
+  const o = P.touch ? P.touch.onRw && onRunway(P.x) : false;
+  toast(o ? 'Samolot zatrzymany. Zapraszamy do wysiadania!' : 'Stoimy… na polu kapusty.', o ? 'good' : 'bad', 3);
+}
+
+/* ---------- podsumowanie ---------- */
+function buildSummary() {
+  const L = CONFIG.landing, d = dcfg(), t = P.touch, kind = P.crashed || (t && t.onRw && onRunway(P.x) ? 'landed' : 'field');
+  let pts = 0; const parts = [];
+  if (t && !P.crashed) {
+    const sinkS = clamp(1 - (t.sink - 0.6) / (L.firm * d.landingTol), 0, 1) * 40; pts += sinkS; parts.push(['Prędkość opadania', Math.round(sinkS), 40, t.sink.toFixed(1) + ' m/s']);
+    const pitchS = (t.pitch >= 2 && t.pitch <= 10 ? 1 : clamp(1 - Math.abs(t.pitch - 6) / 8, 0, 1)) * 10; pts += pitchS; parts.push(['Kąt nosa', Math.round(pitchS), 10, t.pitch.toFixed(0) + '°']);
+    const posS = !t.onRw ? 0 : (t.thr < 1300 && t.thr > 60 ? 20 : clamp(20 - Math.abs(t.thr - 700) / 80, 0, 20)); pts += posS; parts.push(['Trafienie w pas', Math.round(posS), 20, t.onRw ? Math.round(t.thr) + ' m za progiem' : 'obok pasa']);
+    const vf = stallSpeed(clamp(t.flaps, 0, 3)); const spS = clamp(1 - Math.abs(t.V / vf - 1.3) / 0.5, 0, 1) * 10; pts += spS; parts.push(['Prędkość podejścia', Math.round(spS), 10, Math.round(t.V * 3.6) + ' km/h']);
+    const stS = P.rollStopped && onRunway(P.x) ? 15 : 0; pts += stS; parts.push(['Zatrzymanie na pasie', stS, 15, stS ? 'tak' : 'nie']);
+    const bS = P.bounces === 0 ? 5 : 0; pts += bS; parts.push(['Bez odbić', bS, 5, P.bounces + ' odb.']);
+  }
+  let stars = P.crashed ? 0 : pts >= 90 ? 5 : pts >= 75 ? 4 : pts >= 58 ? 3 : pts >= 38 ? 2 : 1;
+  if (kind === 'field' && !P.crashed) stars = Math.min(stars, 2);
+  const comfort = clamp(S.comfort, 0, 1);
+  const fuelUsed = P.fuel0 - P.fuel;
+  let money = P.crashed ? 0 : Math.round((CONFIG.econ.base * d.price + stars * CONFIG.econ.starBonus + comfort * CONFIG.econ.comfortBonus - fuelUsed * CONFIG.econ.fuelCostPerKg) / 10) * 10;
+  money = Math.max(0, money);
+  const reviews = {
+    landed: ['„Lot jak z bajki, kawy nie zdążyłem wypić.”', '„Kapitan chyba zna ten pas osobiście.”', '„Brawa na pokładzie! Naprawdę.”', '„Wylądowaliśmy tam, gdzie planowano. Szok.”'],
+    field: ['„Lądowanie na polu kapusty. Bardzo regionalnie.”', '„Pas był, ale kapitan wolał wieś.”', '„Dostałem kapustę na pamiątkę.”'],
+    hay: ['„Samolot w stogu siana. Wypoczynek na wsi gratis.”', '„Hamulce? Nie, słyszeliśmy tylko ‘szur’.”', '„Zaliczyliśmy agroturystykę na pokładzie.”'],
+    belly: ['„Podwozie to podobno opcja dodatkowa.”', '„Lądowaliśmy na brzuchu — za to bez korków.”', '„Iskry były ładne. Reszta mniej.”'],
+    hard: ['„Czułem każdą kość. Odmawiam piątej gwiazdki.”', '„Pas nas lekko ZASKOCZYŁ.”', '„Walizki wylądowały szybciej od nas.”'],
+    nose: ['„Samolot kłaniał się pasowi. Uprzejmie.”', '„Przednie koło wzięło urlop.”']
+  };
+  const list = reviews[kind] || reviews.hard, picks = [];
+  for (let i = 0; i < 3; i++) picks.push(list[Math.floor(Math.random() * list.length)]);
+  const titleMap = { landed: 'Lądowanie zaliczone!', field: 'Lądowanie… na polu', hay: 'Stóg siana! Komicznie, ale bez ofiar', belly: 'Lądowanie na brzuchu (bez podwozia)', hard: 'Bardzo twarde lądowanie', nose: 'Lądowanie na nos' };
+  return { kind, title: titleMap[kind] || 'Koniec lotu', pts: Math.round(pts), parts, stars, comfort, fuelUsed: Math.round(fuelUsed), money, time: P.t, reviews: Array.from(new Set(picks)) };
+}
+function finishFlight() {
+  const sm = S.summary = buildSummary();
+  save.flights++; save.money += sm.money; save.rep += sm.stars - 3;
+  if (sm.pts > save.bestScore) save.bestScore = sm.pts;
+  save.stars = Math.max(save.stars || 0, sm.stars); save.diff = diffKey; if (sm.kind === 'landed') save.tutorialDone = true;
+  writeSave(); mode = 'summary';
+}
+
+/* ---------- aktualizacja ---------- */
+function update(dt) {
+  clockT += dt;
+  if (mode === 'menu') {
+    if (pressed.Digit1) diffKey = 'calm'; if (pressed.Digit2) diffKey = 'normal'; if (pressed.Digit3) diffKey = 'captain';
+    if (pressed.Enter || pressed.Space) startGame();
+    return;
+  }
+  if (mode === 'summary') {
+    if (pressed.Enter || pressed.Space) startGame(); if (pressed.Escape) mode = 'menu';
+    return;
+  }
+  // --- lot ---
+  if (pressed.Escape) paused = !paused;
+  if (pressed.KeyM) { muted = !muted; if (AU.master) AU.master.gain.value = muted ? 0 : 0.5; }
+  if (paused) return;
+  if (pressed.Tab) { focus = focus === 'cockpit' ? 'cabin' : 'cockpit'; gong(); toast(focus === 'cabin' ? 'Jesteś w kabinie — pilnuj alarmów z kokpitu!' : 'Wracasz za stery.', 'info', 2); }
+  if (focus === 'cockpit' && !P.crashed && !P.done) cockpitInput(dt);
+  const w = P.ap.on && P.h > 500 && warp > 1 ? warp : 1;
+  const steps = Math.max(1, Math.ceil(dt * w / (1 / 60)));
+  for (let i = 0; i < steps; i++) physics(dt * w / steps);
+  cabinUpdate(dt);
+  effects(dt);
+  if (P.crashed) { S.endTimer += dt; if (S.endTimer > 3.2) finishFlight(); }
+  else if (P.done) { S.endTimer += dt; if (S.endTimer > 2.2) finishFlight(); }
+  if (pressed.KeyT && P.ap.on && P.h > 500) { warp = warp === 1 ? CONFIG.timeWarp : 1; toast(warp > 1 ? 'Przyspieszenie czasu ×' + warp : 'Czas normalny', 'info', 1.6); }
+  if (warp > 1 && (!P.ap.on || P.h < 400)) { warp = 1; }
+  for (const k in pressed) pressed[k] = false;
+}
+function startGame() { save.diff = diffKey; resetFlight(); mode = 'flight'; for (const k in pressed) pressed[k] = false; }
+
+function cockpitInput(dt) {
+  const c = CONFIG.plane;
+  if (keys.KeyD) P.thrustCmd = clamp(P.thrustCmd + 0.45 * dt, 0, 1);
+  if (keys.KeyA) P.thrustCmd = clamp(P.thrustCmd - 0.45 * dt, 0, 1);
+  if ((keys.KeyD || keys.KeyA) && P.ap.on) { /* ręczny ciąg nie wyłącza autopilota — ale on i tak go nadpisze */ }
+  if (pressed.KeyF) {
+    const nf = (P.flaps + 1) % 4;
+    if (nf === 0 || P.V <= c.flapMaxSpeed[nf] || P.onGround) { P.flaps = nf; tone(520, 0.12, 'triangle', 0.15); } else toast('Za szybko na klapy ' + nf + '! (max ' + Math.round(c.flapMaxSpeed[nf] * 3.6) + ' km/h)', 'bad', 2.4);
+  }
+  if (pressed.KeyG) {
+    if (P.onGround) { toast('Nie schowasz podwozia na ziemi!', 'bad', 2); }
+    else if (P.gearCmd === 1) { P.gearCmd = 0; tone(300, 0.25, 'triangle', 0.2); }
+    else if (P.V < c.gearMaxSpeed) { P.gearCmd = 1; tone(420, 0.25, 'triangle', 0.2); } else toast('Za szybko na podwozie! (max ' + Math.round(c.gearMaxSpeed * 3.6) + ' km/h)', 'bad', 2.4);
+  }
+  if (pressed.KeyP) {
+    if (P.ap.on) { P.ap.on = false; toast('Autopilot wyłączony', 'info', 1.8); }
+    else if (!P.onGround && P.h >= CONFIG.ap.minAlt && !P.stalled) { P.ap.on = true; P.ap.alt = clamp(Math.round(P.h / 100) * 100, 300, 3000); toast('Autopilot włączony: ' + P.ap.alt + ' m', 'good', 2.4); tone(660, 0.15, 'sine', 0.2); }
+    else toast('Autopilot działa dopiero powyżej ' + CONFIG.ap.minAlt + ' m.', 'bad', 2.2);
+  }
+  if (P.ap.on) {
+    const step = keys.ShiftLeft || keys.ShiftRight ? 500 : CONFIG.ap.altStep;
+    if (pressed.ArrowUp) P.ap.alt = clamp(P.ap.alt + step, 300, 3000);
+    if (pressed.ArrowDown) P.ap.alt = clamp(P.ap.alt - step, 300, 3000);
+  }
+}
+
+function cabinUpdate(dt) {
+  const st = S.steward, cart = S.cart, g = CONFIG.world.g;
+  if (focus === 'cabin' && !P.crashed) {
+    let m = 0; if (keys.KeyA) m -= 1; if (keys.KeyD) m += 1;
+    st.x = clamp(st.x + m * 150 * dt, -440, 330); if (m) { st.dir = m; st.walk += dt * 9; }
+    if (pressed.KeyE && Math.abs(st.x - 305) < 50) { S.doorOpen = S.doorOpen > 0.5 ? 0 : 1; toast(S.doorOpen ? 'Drzwi kokpitu otwarte' : 'Drzwi kokpitu zamknięte', 'info', 1.6); }
+  }
+  // wózek ślizga się po pochyłej podłodze
+  const accF = (P.V - (P.lastV || P.V)) / Math.max(dt, 1e-4); P.lastV = P.V;
+  const aFloor = -(g * Math.sin(P.theta * DEG * 0.9)) - clamp(accF, -8, 8) * 0.35;
+  cart.v += aFloor * 55 * dt; cart.v *= Math.exp(-1.2 * dt); cart.x += cart.v * dt;
+  if (cart.x < -460) { cart.x = -460; cart.v = Math.abs(cart.v) * 0.3; } if (cart.x > -300) { cart.x = -300; cart.v = -Math.abs(cart.v) * 0.3; }
+  S.doorOpen = lerp(S.doorOpen, S.doorOpen > 0.5 ? 1 : 0, 1);
+}
+
+function effects(dt) {
+  // strach pasażerów: ostre manewry, przeciągnięcie, odbicia
+  let f = S.fearNow || 0; S.fearNow = 0;
+  if (!P.onGround) { f = Math.max(f, clamp((Math.abs(P.load - 1) - 0.35) * 1.4, 0, 1), clamp((Math.abs(P.pitchRate) - 12) / 14, 0, 1)); }
+  if (P.stalled) f = Math.max(f, 0.9);
+  if (P.crashed) f = 1;
+  S.fear = lerp(S.fear || 0, f, Math.min(1, dt * (f > (S.fear || 0) ? 6 : 0.6)));
+  if (S.fear > 0.55 && !P.onGround) { S.discomfort += (S.fear - 0.45) * 0.05 * dt * dcfg().comfortMul; }
+  S.comfort = clamp(1 - S.discomfort, 0, 1);
+  // alarmy z kokpitu
+  const al = alarmsNow(); S.alarms = al;
+  if (al.text && clockT - S.lastAlarm > (al.fast ? 0.42 : 0.9)) { S.lastAlarm = clockT; alarmBeep(al.fast && Math.floor(clockT * 2) % 2); }
+  for (let i = S.parts.length - 1; i >= 0; i--) { const p = S.parts[i]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy -= 160 * dt; if (p.y < 0) { p.y = 0; p.vy *= -0.3; } if (p.t > p.life) S.parts.splice(i, 1); }
+  for (let i = S.toasts.length - 1; i >= 0; i--) { S.toasts[i].t -= dt; if (S.toasts[i].t <= 0) S.toasts.splice(i, 1); }
+}
+function alarmsNow() {
+  const c = CONFIG.plane;
+  if (P.crashed || P.done) return {};
+  if (P.stalled) return { text: 'PRZECIĄGNIĘCIE!', fast: true };
+  if (!P.onGround && P.h < 180 && P.vs < -0.5 && P.gearPos < 0.9 && !P.engineOut || (!P.onGround && P.h < 120 && P.gearCmd === 0 && P.vs < -1)) return { text: 'PODWOZIE!', fast: true };
+  if (P.engineOut) return { text: 'BRAK PALIWA!', fast: false };
+  if (P.fuel / c.fuelCap < 0.12) return { text: 'MAŁO PALIWA', fast: false };
+  if (!P.onGround && P.vs < -9) return { text: 'ZBYT SZYBKIE OPADANIE', fast: false };
+  if (!P.onGround && P.h < 100 && P.V < stallSpeed(P.flaps) * 1.12) return { text: 'ZA WOLNO!', fast: true };
+  return {};
+}
+
+/* =====================================================================
+   RYSOWANIE
+   ===================================================================== */
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function txt(s, x, y, size, color, align, stroke, base) {
+  ctx.font = '800 ' + size + 'px "Trebuchet MS","Segoe UI",sans-serif'; ctx.textAlign = align || 'left'; ctx.textBaseline = base || 'alphabetic';
+  if (stroke) { ctx.lineWidth = Math.max(3, size * 0.22); ctx.strokeStyle = stroke; ctx.lineJoin = 'round'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function mixc(a, b, t) {
+  const pa = [parseInt(a.substr(1, 2), 16), parseInt(a.substr(3, 2), 16), parseInt(a.substr(5, 2), 16)], pb = [parseInt(b.substr(1, 2), 16), parseInt(b.substr(3, 2), 16), parseInt(b.substr(5, 2), 16)];
+  return 'rgb(' + Math.round(lerp(pa[0], pb[0], t)) + ',' + Math.round(lerp(pa[1], pb[1], t)) + ',' + Math.round(lerp(pa[2], pb[2], t)) + ')';
+}
+function regionAt(x) { if (x < 3500) return 'grass'; if (x > 17000 && x < 31000) return 'sea'; if (x > 49000) return 'grass'; return x > 15500 && x < 17000 || x > 31000 && x < 32500 ? 'sand' : 'grass'; }
+
+function groundGap(h, Ht) {   // jak daleko pod samolotem leży ziemia (px) — nieliniowo, żeby wysokość się mieściła
+  const g = h < 150 ? h * 0.8 : 120 + 70 * Math.log(1 + (h - 150) / 250);
+  return Math.min(g, Ht * 0.62);
+}
+
+function drawFlightView(Ht) {
+  const planeX = W * 0.3, planeY = Ht * 0.34, wheelDrop = 63;
+  const yg = Math.min(planeY + wheelDrop + groundGap(P.h, Ht), Ht - 6);
+  const tAlt = clamp(P.h / 3500, 0, 1);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, Ht); ctx.clip();
+  // niebo
+  const sg = ctx.createLinearGradient(0, 0, 0, Ht); sg.addColorStop(0, mixc('#5fbdf7', '#2a64c4', tAlt)); sg.addColorStop(1, mixc('#cdeeff', '#a9d4ff', tAlt)); ctx.fillStyle = sg; ctx.fillRect(0, 0, W, Ht);
+  ctx.fillStyle = '#fff6b8'; ctx.beginPath(); ctx.arc(W * 0.84, Ht * 0.2, 34, 0, TAU); ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#f2b73c'; ctx.stroke();
+  const layer = (spacing, factor, fn) => { const off = P.x * factor, first = Math.floor((off - planeX) / spacing) - 1, n = Math.ceil(W / spacing) + 3; for (let i = 0; i < n; i++) { const idx = first + i; fn(planeX + idx * spacing - off, idx); } };
+  // chmury
+  layer(430, 0.22, (sx, idx) => { if (rnd(idx * 3.1) < 0.35) return; const cy = Ht * (0.08 + 0.34 * rnd(idx * 7.7)) + clamp(P.h * 0.012, 0, 18), s = 0.8 + rnd(idx * 1.9) * 0.9; cloud(sx, cy, s); });
+  // góry (daleko), wzgórza, miasto
+  layer(200, 0.05, (sx, idx) => { const hh = 60 + rnd(idx * 5.3) * 80; mountain(sx, yg, 230, hh, '#8aa3c9', '#e9f2ff'); });
+  layer(150, 0.12, (sx, idx) => { const hh = 28 + rnd(idx * 9.1) * 44; hill(sx, yg, 170, hh, '#6fae6a'); });
+  layer(120, 0.3, (sx, idx) => { if (rnd(idx * 13.7) < 0.55) return; const bh = 18 + rnd(idx * 2.3) * 42; ctx.fillStyle = '#9aa7c2'; ctx.fillRect(sx, yg - bh, 26, bh); ctx.fillStyle = '#ffe9a0'; for (let wy = yg - bh + 5; wy < yg - 6; wy += 9) ctx.fillRect(sx + 5, wy, 5, 5), ctx.fillRect(sx + 15, wy, 5, 5); });
+  // ziemia
+  for (let sx = -20; sx < W + 20; sx += 20) {
+    const wx = P.x + (sx - planeX), reg = regionAt(wx);
+    ctx.fillStyle = reg === 'sea' ? (Math.floor(wx / 60) % 2 ? '#2f93da' : '#2a86cc') : reg === 'sand' ? '#f1d98a' : (Math.floor(wx / 80) % 2 ? '#7fcd52' : '#74c24a');
+    ctx.fillRect(sx, yg, 21, Ht - yg + 4);
+  }
+  ctx.fillStyle = INK; ctx.fillRect(0, yg - 1, W, 3);
+  // elementy ziemi: drzewa, fale, pasy, stóg
+  const sc = clamp(1.15 - P.h / 1100, 0.25, 1);
+  layer(70, 1, (sx, idx) => {
+    const wx = P.x + (sx - planeX), reg = regionAt(wx);
+    if (onRunway(wx) || onRunway(wx + 40)) return;
+    const r = rnd(idx * 4.9);
+    if (reg === 'grass' && r > 0.62) tree(sx, yg, sc * (0.7 + r * 0.6));
+    else if (reg === 'sea' && r > 0.7) { ctx.strokeStyle = '#d9f0ff'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(sx, yg + 8); ctx.quadraticCurveTo(sx + 10, yg + 2, sx + 20, yg + 8); ctx.stroke(); }
+  });
+  for (const rw of [startRunway(), destRunway()]) runwayDraw(rw[0], rw[1], planeX, yg, Ht);
+  // stóg siana na końcu pasów
+  for (const rw of [startRunway(), destRunway()]) haystack(planeX + (rw[1] + CONFIG.route.hayGap) - P.x, yg, sc);
+  // cień
+  ctx.fillStyle = 'rgba(0,0,0,' + (0.28 * (1 - clamp(P.h / 700, 0, 0.85))) + ')'; ctx.beginPath(); ctx.ellipse(planeX, yg + 4, 82 * (1 - 0.5 * clamp(P.h / 500, 0, 1)), 8, 0, 0, TAU); ctx.fill();
+  // smugi przy dużej prędkości
+  if (P.V > 70 && !P.crashed) { ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 3; for (let i = 0; i < 6; i++) { const yy = planeY - 60 + i * 24 + rnd(i) * 10, xx = ((i * 211 - P.x * 0.9) % (W + 200) + W + 200) % (W + 200) - 100; ctx.beginPath(); ctx.moveTo(xx, yy); ctx.lineTo(xx + 40 + P.V * 0.25, yy); ctx.stroke(); } }
+  // samolot
+  const hayX = planeX; if (P.crashed === 'hay') drawPlane(planeX, yg - wheelDrop * 0.55, 1, Math.min(P.theta, 4), P.gearPos, P.flaps, 0, true);
+  else drawPlane(planeX, P.onGround ? yg - wheelDrop : planeY + (yg - (planeY + wheelDrop + groundGap(P.h, Ht))) * 0, 1, P.theta, P.gearPos, P.flaps, P.thrust, P.onGround, P.crashed === 'belly');
+  // iskry i szczątki
+  for (const p of S.parts) { ctx.fillStyle = p.c; ctx.globalAlpha = clamp(1 - p.t / p.life, 0, 1); ctx.fillRect(planeX + (p.x - P.x) - 3, yg - p.y - 3, 6, 6); } ctx.globalAlpha = 1;
+  if (P.crashed === 'hay') { for (let i = 0; i < 18; i++) { ctx.fillStyle = '#f2d14b'; ctx.fillRect(planeX - 70 + rnd(i * 3.3) * 170, yg - 8 - rnd(i * 9.9) * 70 * (1 - S.endTimer * 0.2), 10, 4); } }
+  ctx.restore();
+  return { planeX, planeY, yg };
+}
+function cloud(x, y, s) { ctx.fillStyle = '#fff'; ctx.strokeStyle = '#c6dff5'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, 26 * s, 0, TAU); ctx.arc(x + 32 * s, y + 6 * s, 22 * s, 0, TAU); ctx.arc(x - 30 * s, y + 8 * s, 20 * s, 0, TAU); ctx.arc(x + 6 * s, y + 12 * s, 24 * s, 0, TAU); ctx.fill(); }
+function mountain(x, base, w, h, col, snow) { ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(x - w / 2, base); ctx.lineTo(x, base - h); ctx.lineTo(x + w / 2, base); ctx.closePath(); ctx.fill(); ctx.fillStyle = snow; ctx.beginPath(); ctx.moveTo(x - w * 0.11, base - h * 0.78); ctx.lineTo(x, base - h); ctx.lineTo(x + w * 0.11, base - h * 0.78); ctx.lineTo(x + w * 0.03, base - h * 0.7); ctx.lineTo(x - w * 0.04, base - h * 0.75); ctx.closePath(); ctx.fill(); }
+function hill(x, base, w, h, col) { ctx.fillStyle = col; ctx.beginPath(); ctx.ellipse(x, base, w / 2, h, 0, Math.PI, TAU); ctx.fill(); }
+function tree(x, base, s) { ctx.fillStyle = '#7a4a21'; ctx.fillRect(x - 3 * s, base - 14 * s, 6 * s, 14 * s); ctx.fillStyle = '#2f9d45'; ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, base - 24 * s, 13 * s, 0, TAU); ctx.fill(); ctx.stroke(); }
+function haystack(x, yg, s) { if (x < -120 || x > W + 120) return; ctx.fillStyle = '#f2c94c'; ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(x - 60, yg); ctx.quadraticCurveTo(x - 55, yg - 74, x, yg - 74); ctx.quadraticCurveTo(x + 55, yg - 74, x + 60, yg); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.strokeStyle = '#d9a82a'; ctx.lineWidth = 3; for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(x + i * 16, yg - 6); ctx.lineTo(x + i * 12, yg - 62); ctx.stroke(); } }
+function runwayDraw(x0, x1, planeX, yg, Ht) {
+  const sx0 = planeX + x0 - P.x, sx1 = planeX + x1 - P.x; if (sx1 < -50 || sx0 > W + 50) return;
+  ctx.fillStyle = '#434a5c'; ctx.fillRect(sx0, yg - 5, sx1 - sx0, 11); ctx.fillStyle = INK; ctx.fillRect(sx0, yg - 5, sx1 - sx0, 3);
+  ctx.fillStyle = '#fff'; for (let x = Math.max(sx0 + 140, Math.floor((-60 - sx0) / 80) * 80 + sx0); x < Math.min(sx1 - 100, W + 60); x += 80) ctx.fillRect(x, yg, 40, 3);
+  ctx.fillStyle = '#fff'; for (let i = 0; i < 5; i++) { ctx.fillRect(sx0 + 8 + i * 9, yg - 4, 5, 9); ctx.fillRect(sx1 - 14 - i * 9, yg - 4, 5, 9); }
+  // znacznik strefy przyziemienia i wiatrowskaz
+  if (x0 === destRunway()[0]) { ctx.fillStyle = '#ffd23f'; ctx.fillRect(sx0 + 300, yg - 4, 70, 9); txt('LĄDUJ TU', sx0 + 335, yg + 28, 13, '#fff', 'center', INK); }
+  const wx = sx0 - 26; if (wx > -30 && wx < W + 30) { ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(wx, yg); ctx.lineTo(wx, yg - 42); ctx.stroke(); ctx.fillStyle = '#ff7a1a'; ctx.beginPath(); ctx.moveTo(wx, yg - 42); ctx.lineTo(wx + 28, yg - 36 + Math.sin(clockT * 5) * 2); ctx.lineTo(wx, yg - 28); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+}
+
+function drawPlane(cx, cy, s, theta, gearPos, flaps, thrust, onGround, belly) {
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(-theta * DEG); ctx.scale(s, s); ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.lineWidth = 4; ctx.strokeStyle = INK;
+  // podwozie (z tyłu)
+  if (gearPos > 0.04 || belly) {
+    const gl = (belly ? 0.2 : gearPos) * 28; ctx.strokeStyle = INK; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(12, 22); ctx.lineTo(12, 22 + gl); ctx.stroke(); ctx.beginPath(); ctx.moveTo(78, 22); ctx.lineTo(78, 22 + gl * 0.9); ctx.stroke();
+    ctx.fillStyle = '#2b2f3b'; ctx.lineWidth = 3; for (const wx of [12, 78]) { ctx.beginPath(); ctx.arc(wx, 22 + gl + 6, 9, 0, TAU); ctx.fill(); ctx.stroke(); }
+  }
+  // stateczniki
+  ctx.fillStyle = '#e8453c'; ctx.beginPath(); ctx.moveTo(-98, -6); ctx.lineTo(-84, -64); ctx.lineTo(-56, -62); ctx.lineTo(-44, -22); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#c9d6ea'; ctx.beginPath(); ctx.moveTo(-96, 2); ctx.lineTo(-62, -4); ctx.lineTo(-56, 6); ctx.lineTo(-94, 12); ctx.closePath(); ctx.fill(); ctx.stroke();
+  // kadłub
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(-100, -2); ctx.quadraticCurveTo(-64, -24, -20, -24); ctx.lineTo(56, -24); ctx.quadraticCurveTo(104, -22, 114, 2); ctx.quadraticCurveTo(104, 24, 60, 24); ctx.lineTo(-30, 24); ctx.quadraticCurveTo(-74, 20, -100, -2); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#3b82f6'; ctx.beginPath(); ctx.moveTo(-84, 8); ctx.lineTo(100, 8); ctx.quadraticCurveTo(110, 8, 109, 14); ctx.quadraticCurveTo(100, 24, 60, 24); ctx.lineTo(-30, 24); ctx.quadraticCurveTo(-60, 22, -84, 8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#6dd3ff'; ctx.lineWidth = 3; for (let i = 0; i < 8; i++) { ctx.beginPath(); ctx.arc(-50 + i * 15, -8, 5, 0, TAU); ctx.fill(); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(76, -22); ctx.quadraticCurveTo(100, -20, 108, -4); ctx.lineTo(80, -4); ctx.closePath(); ctx.fillStyle = '#4a6ea8'; ctx.fill(); ctx.stroke();
+  // skrzydło + klapy
+  ctx.fillStyle = '#9db4d6'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(-6, 10); ctx.lineTo(-46, 34); ctx.lineTo(-18, 37); ctx.lineTo(44, 12); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.save(); ctx.translate(-24, 36); ctx.rotate(flaps * 9 * DEG); ctx.fillStyle = '#f2a13c'; ctx.fillRect(-26, -3, 30, 7); ctx.strokeRect(-26, -3, 30, 7); ctx.restore();
+  // silnik + płomień
+  ctx.fillStyle = '#5b6578'; roundRect(2, 26, 44, 16, 8); ctx.fill(); ctx.stroke();
+  if (thrust > 0.05) { ctx.fillStyle = 'rgba(255,170,40,' + (0.35 + thrust * 0.5) + ')'; ctx.beginPath(); ctx.moveTo(2, 28); ctx.lineTo(-18 - thrust * 40 - Math.random() * 10, 34); ctx.lineTo(2, 40); ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+}
+
+/* ---------- kabina ---------- */
+const PAX = [
+  { seat: 1, c: '#e76f51', skin: '#f4c7a1', hat: 0 }, { seat: 2, c: '#2a9d8f', skin: '#c68b5d', hat: 1 }, { seat: 3, c: '#9b5de5', skin: '#f4c7a1', hat: 0 },
+  { seat: 4, c: '#f4a261', skin: '#8d5a3a', hat: 0 }, { seat: 6, c: '#4361ee', skin: '#f4c7a1', hat: 2 }, { seat: 7, c: '#ef476f', skin: '#d9a77c', hat: 0 },
+  { seat: 8, c: '#06d6a0', skin: '#f4c7a1', hat: 1 }, { seat: 9, c: '#ffd166', skin: '#a56a43', hat: 0 }
+];
+function face(x, y, r, fearV, skin) {
+  ctx.fillStyle = skin; ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill(); ctx.stroke();
+  const er = r * (0.2 + fearV * 0.2); ctx.fillStyle = '#fff'; for (const ex of [r * 0.3, r * 0.75]) { ctx.beginPath(); ctx.arc(x + ex, y - r * 0.15, er, 0, TAU); ctx.fill(); ctx.lineWidth = 2; ctx.stroke(); ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(x + ex + 1, y - r * 0.15, er * 0.45, 0, TAU); ctx.fill(); ctx.fillStyle = '#fff'; }
+  ctx.strokeStyle = INK; ctx.lineWidth = 2.5; ctx.beginPath();
+  if (fearV < 0.25) ctx.arc(x + r * 0.55, y + r * 0.1, r * 0.3, 0.2, Math.PI - 0.2); else if (fearV < 0.6) { ctx.moveTo(x + r * 0.25, y + r * 0.55); ctx.lineTo(x + r * 0.85, y + r * 0.55); } else ctx.ellipse(x + r * 0.55, y + r * 0.6, r * 0.18, r * 0.3, 0, 0, TAU);
+  ctx.stroke();
+  if (fearV > 0.7) { ctx.fillStyle = '#7fd4ff'; ctx.beginPath(); ctx.arc(x - r * 0.9, y - r * 0.4, 3.5, 0, TAU); ctx.fill(); }
+}
+function person(x, floorY, h, color, skin, fearV, hat, walk, dir, uniform) {
+  ctx.save(); ctx.translate(x, floorY); ctx.scale(dir || 1, 1);
+  const sw = Math.sin(walk || 0) * 8;
+  ctx.strokeStyle = INK; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-5, -h * 0.4); ctx.lineTo(-5 + sw, 0); ctx.moveTo(5, -h * 0.4); ctx.lineTo(5 - sw, 0); ctx.stroke();
+  ctx.fillStyle = color; roundRect(-12, -h * 0.85, 24, h * 0.5, 8); ctx.fill(); ctx.lineWidth = 3; ctx.stroke();
+  if (uniform) { ctx.fillStyle = '#ffd23f'; ctx.fillRect(-12, -h * 0.62, 24, 4); }
+  face(1, -h * 0.97, 13, fearV || 0, skin); if (hat === 1) { ctx.fillStyle = INK; ctx.fillRect(-12, -h * 1.1, 28, 5); ctx.beginPath(); ctx.arc(2, -h * 1.07, 10, Math.PI, TAU); ctx.fill(); }
+  if (uniform === 2) { ctx.fillStyle = '#2b3b6b'; ctx.fillRect(-13, -h * 1.12, 30, 7); ctx.beginPath(); ctx.arc(2, -h * 1.09, 12, Math.PI, TAU); ctx.fill(); }
+  ctx.restore();
+}
+function drawCabin(x, y, w, h) {
+  ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  const bg = ctx.createLinearGradient(0, y, 0, y + h); bg.addColorStop(0, '#2a3252'); bg.addColorStop(1, '#1a2038'); ctx.fillStyle = bg; ctx.fillRect(x, y, w, h);
+  const sc = Math.min(w * 0.96 / 1000, h * 0.84 / 300);
+  ctx.translate(x + w / 2, y + h * 0.5); ctx.rotate(-P.theta * DEG * 0.6); ctx.scale(sc, sc);
+  // kadłub
+  ctx.lineJoin = 'round'; ctx.lineWidth = 7; ctx.strokeStyle = INK; ctx.fillStyle = '#e9eef7'; roundRect(-500, -150, 1000, 300, 130); ctx.fill(); ctx.stroke();
+  ctx.save(); roundRect(-492, -142, 984, 284, 124); ctx.clip();
+  ctx.fillStyle = '#fff4d6'; ctx.fillRect(-500, -150, 1000, 300);
+  ctx.fillStyle = '#7d8bb0'; ctx.fillRect(-500, 70, 1000, 90); ctx.fillStyle = '#5d6a8f'; ctx.fillRect(-500, 70, 1000, 7);
+  // bagażniki
+  ctx.fillStyle = '#e3d3b2'; ctx.fillRect(-470, -125, 700, 28); ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.strokeRect(-470, -125, 700, 28); for (let i = 0; i < 14; i++) { ctx.beginPath(); ctx.moveTo(-470 + i * 50, -125); ctx.lineTo(-470 + i * 50, -97); ctx.stroke(); }
+  // okna z niebem
+  for (let i = 0; i < 12; i++) { const wx = -300 + i * 50; ctx.fillStyle = mixc('#6fc0ff', '#2f6fd0', clamp(P.h / 3000, 0, 1)); ctx.beginPath(); ctx.ellipse(wx, -62, 15, 20, 0, 0, TAU); ctx.fill(); ctx.lineWidth = 4; ctx.stroke(); ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(wx - 3 + Math.sin(P.x * 0.002 + i) * 4, -62, 5, 0, TAU); ctx.fill(); }
+  // kuchnia (galley) i toaleta
+  ctx.fillStyle = '#c9d3e6'; ctx.fillRect(-480, -40, 130, 110); ctx.strokeRect(-480, -40, 130, 110); ctx.fillStyle = '#8a97b5'; ctx.fillRect(-470, -30, 50, 40); ctx.fillRect(-410, -30, 50, 40); ctx.fillStyle = '#e8453c'; ctx.fillRect(-445, -52, 20, 12); txt('KUCHNIA', -415, -62, 14, INK, 'center');
+  ctx.fillStyle = '#b8c4de'; ctx.fillRect(-340, -40, 60, 110); ctx.strokeRect(-340, -40, 60, 110); txt('WC', -310, -52, 20, INK, 'center'); ctx.fillStyle = S.alarms.wc ? '#e8453c' : '#3ddc84'; ctx.beginPath(); ctx.arc(-310, -20, 5, 0, TAU); ctx.fill();
+  // wózek
+  cartDraw(S.cart.x, 70);
+  // fotele + pasażerowie
+  const fv = S.fear || 0;
+  for (let r = 0; r < 10; r++) { const sx = -250 + r * 52; seat(sx, 70); }
+  for (const p of PAX) { const sx = -250 + p.seat * 52; ctx.save(); ctx.translate(sx, 0); ctx.fillStyle = p.c; roundRect(-12, 16, 24, 38, 9); ctx.fill(); ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); face(sx + 1, 6, 13, clamp(fv + 0.0, 0, 1), p.skin); if (p.hat === 1) { ctx.fillStyle = INK; ctx.fillRect(sx - 12, -10, 28, 5); ctx.beginPath(); ctx.arc(sx + 2, -7, 10, Math.PI, TAU); ctx.fill(); } else if (p.hat === 2) { ctx.fillStyle = '#ef476f'; ctx.beginPath(); ctx.arc(sx + 1, -2, 14, Math.PI, TAU); ctx.fill(); } }
+  // drzwi kokpitu i kokpit
+  ctx.fillStyle = '#9aa7c4'; ctx.fillRect(290, -150, 18, 220); ctx.strokeRect(290, -150, 18, 220);
+  if (S.doorOpen > 0.5) { ctx.fillStyle = 'rgba(40,60,110,0.55)'; ctx.fillRect(290, -150, 18, 220); } else { ctx.fillStyle = '#7d8cae'; ctx.fillRect(292, -110, 14, 150); }
+  ctx.fillStyle = '#26304f'; ctx.fillRect(308, -140, 180, 220);
+  ctx.fillStyle = mixc('#6fc0ff', '#2f6fd0', clamp(P.h / 3000, 0, 1)); ctx.beginPath(); ctx.moveTo(430, -120); ctx.lineTo(486, -70); ctx.lineTo(486, -20); ctx.lineTo(430, -20); ctx.closePath(); ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.stroke();
+  ctx.fillStyle = '#3a4468'; ctx.fillRect(380, 20, 70, 50); ctx.fillStyle = '#3ddc84'; for (let i = 0; i < 4; i++) ctx.fillRect(388 + i * 15, 30, 9, 6); ctx.fillStyle = '#ffd23f'; ctx.fillRect(388, 46, 55, 5);
+  ctx.fillStyle = '#4361ee'; roundRect(330, 20, 34, 52, 8); ctx.fill(); ctx.stroke(); person(347, 70, 78, '#2b3b6b', '#f4c7a1', clamp(fv, 0, 1), 0, 0, 1, 2);
+  // znak "zapiąć pasy"
+  ctx.fillStyle = '#ffd23f'; roundRect(250, -92, 30, 18, 4); ctx.fill(); ctx.stroke();
+  // steward
+  person(S.steward.x, 70, 84, '#e8453c', '#f1c9a5', clamp(fv, 0, 1) * 0.8, 2, S.steward.walk, S.steward.dir, 1);
+  if (focus === 'cabin' && Math.abs(S.steward.x - 305) < 50) txt('E — drzwi', 305, -118, 14, '#fff', 'center', INK);
+  ctx.restore(); // clip wnętrza
+  ctx.lineWidth = 7; ctx.strokeStyle = INK; roundRect(-500, -150, 1000, 300, 130); ctx.stroke();
+  ctx.restore();
+}
+function seat(x, floorY) {
+  ctx.fillStyle = '#3b63d4'; ctx.strokeStyle = INK; ctx.lineWidth = 3;
+  roundRect(x - 22, floorY - 66, 14, 64, 6); ctx.fill(); ctx.stroke(); roundRect(x - 22, floorY - 28, 44, 14, 5); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#243f9a'; ctx.fillRect(x - 16, floorY - 14, 8, 12);
+}
+function cartDraw(x, floorY) {
+  ctx.fillStyle = '#d9dde8'; ctx.strokeStyle = INK; ctx.lineWidth = 3.5; roundRect(x - 30, floorY - 58, 60, 52, 5); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#8fa0c7'; ctx.fillRect(x - 24, floorY - 50, 48, 10); ctx.fillStyle = '#ff7a59'; ctx.fillRect(x - 20, floorY - 66, 9, 10); ctx.fillStyle = '#5ac8fa'; ctx.fillRect(x - 6, floorY - 66, 9, 10); ctx.fillStyle = '#ffd23f'; ctx.fillRect(x + 8, floorY - 66, 9, 10);
+  ctx.fillStyle = INK; for (const wx of [-18, 18]) { ctx.beginPath(); ctx.arc(x + wx, floorY - 4, 5, 0, TAU); ctx.fill(); }
+}
+
+/* ---------- HUD ---------- */
+function drawHUD(Ht, pos) {
+  const R = CONFIG.route, kmh = P.V * 3.6, distDest = R.length - P.x, frac = clamp(P.x / R.length, 0, 1);
+  // pasek trasy
+  const bx = 16, by = 12, bw = W - 32;
+  ctx.fillStyle = 'rgba(20,30,60,0.72)'; roundRect(bx, by, bw, 26, 13); ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = INK; ctx.stroke();
+  ctx.fillStyle = '#ffd23f'; roundRect(bx + 3, by + 3, Math.max(20, (bw - 6) * frac), 20, 10); ctx.fill();
+  txt('🛫', bx + 8, by + 20, 16, '#fff', 'left'); txt('🛬', bx + bw - 28, by + 20, 16, '#fff', 'left');
+  txt(Math.max(0, distDest / 1000).toFixed(1).replace('.', ',') + ' km do celu', W / 2, by + 19, 14, '#fff', 'center', INK);
+  // panel przyrządów
+  const px = 16, py = 48, pw = 190, ph = 214;
+  ctx.fillStyle = 'rgba(20,30,60,0.76)'; roundRect(px, py, pw, ph, 14); ctx.fill(); ctx.stroke();
+  const row = (i, label, val, col) => { txt(label, px + 12, py + 24 + i * 25, 12, '#9fb3d9', 'left'); txt(val, px + pw - 12, py + 24 + i * 25, 17, col || '#fff', 'right'); };
+  const vr = (P.flaps === 0 ? 52 : 46) * 3.6;
+  row(0, 'PRĘDKOŚĆ', Math.round(kmh) + ' km/h', P.stalled ? '#ff5a5a' : P.onGround && kmh > vr && !P.airborneOnce ? '#ffd23f' : '#fff');
+  row(1, 'WYSOKOŚĆ', Math.round(P.h) + ' m');
+  row(2, 'OPADANIE', (P.vs >= 0 ? '+' : '') + P.vs.toFixed(1) + ' m/s', P.vs < -5 ? '#ff9a5a' : '#fff');
+  const fp = P.fuel / CONFIG.plane.fuelCap;
+  row(3, 'PALIWO', Math.round(fp * 100) + '%', fp < 0.15 ? '#ff5a5a' : '#fff');
+  row(4, 'KĄT NOSA', Math.round(P.theta) + '°');
+  row(5, 'KLAPY', P.flaps + '/3', P.flaps >= 2 ? '#ffd23f' : '#fff');
+  row(6, 'PODWOZIE', P.gearPos > 0.95 ? 'WYP.' : P.gearPos < 0.05 ? 'SCHOW.' : '…', P.gearPos > 0.95 ? '#3ddc84' : '#fff');
+  txt('CIĄG', px + 12, py + 24 + 7 * 25, 12, '#9fb3d9', 'left');
+  ctx.fillStyle = '#26304f'; roundRect(px + 62, py + 7 * 25 + 11, pw - 76, 12, 6); ctx.fill(); ctx.fillStyle = '#ff8a3c'; roundRect(px + 62, py + 7 * 25 + 11, Math.max(8, (pw - 76) * P.thrust), 12, 6); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(px + 62 + (pw - 76) * P.thrustCmd - 1, py + 7 * 25 + 8, 3, 18);
+  // autopilot / przyspieszenie
+  txt(P.ap.on ? 'AUTOPILOT ' + P.ap.alt + ' m' : 'AUTOPILOT WYŁ.', px + 12, py + ph + 20, 13, P.ap.on ? '#3ddc84' : '#cfd9ee', 'left', INK);
+  if (warp > 1) txt('⏩ czas ×' + warp, px + 12, py + ph + 40, 13, '#ffd23f', 'left', INK);
+  // ścieżka podejścia (jak ILS)
+  if (distDest < 9000 && distDest > -400 && !P.onGround) {
+    const gx = W - 52, gy = 70, gh = 150; ctx.fillStyle = 'rgba(20,30,60,0.76)'; roundRect(gx - 22, gy - 16, 44, gh + 32, 12); ctx.fill(); ctx.stroke();
+    const dev = clamp((P.h - Math.max(0, distDest + 300) * 0.052) / 80, -1, 1);
+    ctx.strokeStyle = '#6a7aa6'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(gx - 12, gy + gh / 2); ctx.lineTo(gx + 12, gy + gh / 2); ctx.stroke();
+    ctx.fillStyle = Math.abs(dev) < 0.25 ? '#3ddc84' : '#ffd23f'; ctx.beginPath(); ctx.arc(gx, gy + gh / 2 - dev * gh / 2, 9, 0, TAU); ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = INK; ctx.stroke();
+    txt('ŚCIEŻKA', gx, gy - 22 + 0, 9, '#fff', 'center');
+  }
+  // wskazówka samouczka
+  const hint = save.tutorialDone ? '' : tutorialHint();
+  if (hint) { ctx.font = '800 17px "Trebuchet MS",sans-serif'; const tw = ctx.measureText(hint).width + 36; ctx.fillStyle = 'rgba(255,247,224,0.96)'; roundRect(W / 2 - tw / 2, Ht - 46, tw, 34, 17); ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = INK; ctx.stroke(); txt(hint, W / 2, Ht - 23, 17, INK, 'center'); }
+}
+function tutorialHint() {
+  const R = CONFIG.route, dd = R.length - P.x;
+  if (P.crashed || P.done) return '';
+  if (P.onGround && !P.airborneOnce) {
+    if (P.thrustCmd < 0.9 && P.V < 30) return 'Samouczek: przytrzymaj D — pełny ciąg!';
+    if (P.V < 50) return 'Rozpędzamy się… przy ok. 190 km/h pociągnij S (nos w górę)';
+    return 'Teraz! Przytrzymaj S — oderwij się od pasa';
+  }
+  if (P.onGround) return P.V > 20 ? 'Hamuj: przytrzymaj spację' : '';
+  if (P.gearPos > 0.5 && P.gearCmd === 1 && dd > 15000 && P.h > 30) return 'Schowaj podwozie: G';
+  if (P.flaps > 0 && dd > 15000 && P.V > 90 && P.h > 150) return 'Schowaj klapy: F (naciskaj do 0)';
+  if (!P.ap.on && dd > 20000 && P.h > 900) return 'Włącz autopilota: P';
+  if (P.ap.on && dd > 25000) return 'Autopilot leci sam. Tab — kabina, T — przyspiesz czas.';
+  if (dd <= 25000 && dd > 6000) return P.ap.alt > 400 ? 'Zniżanie: strzałka ↓ obniża wysokość autopilota (Shift = ×5)' : 'Zbliżasz się do pasa. Trzymaj ścieżkę.';
+  if (dd <= 6000 && dd > 1500) return (P.gearCmd === 1 ? '' : 'G — wypuść podwozie! ') + (P.flaps < 2 ? 'F — klapy 2–3. ' : '') + 'A — zwolnij.';
+  if (dd <= 1500 && P.h < 120) return 'Wyrównaj (S), lądujemy poniżej 3 m/s. Nie za mocno!';
+  return '';
+}
+function drawToasts(Ht) {
+  let y = 80;
+  for (const t of S.toasts) {
+    ctx.font = '800 17px "Trebuchet MS",sans-serif'; const w = ctx.measureText(t.text).width + 32, a = clamp(Math.min(t.t, 0.5) / 0.5, 0, 1);
+    ctx.globalAlpha = a; ctx.fillStyle = t.kind === 'bad' ? '#ffd9d4' : t.kind === 'good' ? '#d8f7dd' : '#fff7e0'; roundRect(W / 2 - w / 2, y, w, 32, 16); ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = INK; ctx.stroke(); txt(t.text, W / 2, y + 22, 17, INK, 'center'); ctx.globalAlpha = 1; y += 38;
+  }
+}
+
+/* ---------- ekrany ---------- */
+function drawFlight() {
+  const Ht = Math.round(H * 0.4), Hc = H - Ht;
+  const pos = drawFlightView(Ht);
+  drawCabin(0, Ht, W, Hc);
+  drawHUD(Ht, pos);
+  // podświetlenie aktywnej części i przyciemnienie nieaktywnej
+  const act = focus === 'cockpit' ? [0, 0, W, Ht] : [0, Ht, W, Hc], ina = focus === 'cockpit' ? [0, Ht, W, Hc] : [0, 0, W, Ht];
+  ctx.fillStyle = 'rgba(8,12,28,0.28)'; ctx.fillRect(ina[0], ina[1], ina[2], ina[3]);
+  ctx.lineWidth = 6; ctx.strokeStyle = '#ffd23f'; ctx.strokeRect(act[0] + 3, act[1] + 3, act[2] - 6, act[3] - 6);
+  ctx.fillStyle = INK; ctx.fillRect(0, Ht - 3, W, 6);
+  txt(focus === 'cockpit' ? '✈ STERY  (Tab → kabina)' : '☕ KABINA  (Tab → stery)', 14, focus === 'cockpit' ? Ht - 14 : Ht + 26, 15, '#ffd23f', 'left', INK);
+  // alarm z kokpitu (widoczny zwłaszcza w kabinie)
+  const al = S.alarms; if (al && al.text) { const flash = Math.floor(clockT * 4) % 2; ctx.fillStyle = flash ? 'rgba(232,69,60,0.92)' : 'rgba(120,20,20,0.92)'; roundRect(W / 2 - 230, Ht + 14, 460, 44, 14); ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = INK; ctx.stroke(); txt('🔔 KOKPIT: ' + al.text, W / 2, Ht + 44, 21, '#fff', 'center'); }
+  drawToasts(Ht);
+  if (paused) { ctx.fillStyle = 'rgba(8,12,28,0.7)'; ctx.fillRect(0, 0, W, H); txt('PAUZA', W / 2, H / 2 - 10, 52, '#ffd23f', 'center', INK); txt('Esc — wróć do lotu · M — wycisz dźwięk', W / 2, H / 2 + 34, 19, '#fff', 'center'); }
+  // komiczne napisy przy rozbiciu
+  if (P.crashed || P.done) { const m = P.crashed === 'hay' ? 'SZUR! Stóg siana amortyzuje.' : P.crashed === 'belly' ? 'Lądowanie na brzuchu — iskry!' : P.crashed ? 'Auć!' : ''; if (m) txt(m, W / 2, Ht * 0.52, 34, '#fff', 'center', INK); }
+}
+function drawMenu() {
+  UI.buttons.length = 0;
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#58b8f5'); g.addColorStop(0.7, '#cdeeff'); g.addColorStop(0.7, '#7fcd52'); g.addColorStop(1, '#5fb339'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 5; i++) cloud(((i * 330 + clockT * 14) % (W + 300)) - 100, 80 + (i % 3) * 55, 1 + (i % 2) * 0.4);
+  drawPlane(W * 0.5 + Math.sin(clockT * 1.2) * 14, H * 0.3 + Math.cos(clockT * 1.7) * 9, 1.25, 4 + Math.sin(clockT) * 2, 0, 0, 0.6, false);
+  txt('Kapitan i załoga', W / 2, H * 0.5, Math.min(64, W * 0.09), '#fff', 'center', INK);
+  txt('Pilotuj samolot i dbaj o pasażerów — oba naraz. Powodzenia!', W / 2, H * 0.5 + 34, 19, INK, 'center');
+  // trudność
+  const cw = Math.min(220, (W - 80) / 3), gap = 14, total = cw * 3 + gap * 2, x0 = (W - total) / 2, y0 = H * 0.5 + 58;
+  const keysD = ['calm', 'normal', 'captain'];
+  keysD.forEach((k, i) => {
+    const d = CONFIG.difficulty[k], x = x0 + i * (cw + gap), sel = diffKey === k;
+    UI.buttons.push({ x, y: y0, w: cw, h: 84, fn: () => { diffKey = k; } });
+    ctx.fillStyle = sel ? '#ffd23f' : '#fff7e0'; roundRect(x, y0, cw, 84, 14); ctx.fill(); ctx.lineWidth = sel ? 5 : 3; ctx.strokeStyle = INK; ctx.stroke();
+    txt((i + 1) + '. ' + d.name, x + cw / 2, y0 + 30, 19, INK, 'center'); txt(d.desc, x + cw / 2, y0 + 56, 12, '#4a5470', 'center');
+  });
+  button(W / 2 - 130, y0 + 104, 260, 54, '▶ Start lotu (Enter)', startGame, true);
+  txt('Trasa: ' + CONFIG.route.name + ' (' + (CONFIG.route.length / 1000).toFixed(0) + ' km)', W / 2, y0 + 188, 16, INK, 'center');
+  txt('Loty: ' + save.flights + '  ·  Zarobek: ' + save.money + ' zł  ·  Reputacja: ' + (save.rep >= 0 ? '+' : '') + save.rep + '  ·  Najlepsze lądowanie: ' + save.bestScore + '/100', W / 2, y0 + 212, 15, '#27324f', 'center');
+  txt('Stery: W/S nos · A/D ciąg · F klapy · G podwozie · Spacja hamulce · P autopilot · Tab kabina/stery', W / 2, H - 24, 14, '#27324f', 'center');
+}
+function drawSummary() {
+  UI.buttons.length = 0;
+  const sm = S.summary; ctx.fillStyle = '#16203d'; ctx.fillRect(0, 0, W, H);
+  const g = ctx.createRadialGradient(W / 2, 0, 50, W / 2, 0, H); g.addColorStop(0, '#34457a'); g.addColorStop(1, '#16203d'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  txt(sm.title, W / 2, 70, Math.min(40, W * 0.05), '#fff', 'center', INK);
+  for (let i = 0; i < 5; i++) txt('★', W / 2 - 100 + i * 50, 128, 44, i < sm.stars ? '#ffd23f' : '#4a5476', 'center', INK);
+  let y = 168;
+  if (sm.parts.length) { for (const p of sm.parts) { txt(p[0], W / 2 - 230, y, 16, '#cfd9ee', 'left'); txt(p[3], W / 2 + 20, y, 15, '#9fb3d9', 'right'); txt(p[1] + '/' + p[2], W / 2 + 230, y, 16, '#fff', 'right'); y += 25; } }
+  else { txt('Brak oceny lądowania — samolot nie dotknął pasa jak należy.', W / 2, y + 10, 16, '#cfd9ee', 'center'); y += 34; }
+  y += 8; txt('Pasażerowie: komfort ' + Math.round(sm.comfort * 100) + '%  ·  Paliwo: ' + sm.fuelUsed + ' kg  ·  Czas: ' + Math.floor(sm.time / 60) + ' min ' + Math.round(sm.time % 60) + ' s', W / 2, y, 16, '#fff', 'center'); y += 30;
+  txt('Zarobek: ' + sm.money + ' zł   (razem: ' + save.money + ' zł)', W / 2, y, 24, '#3ddc84', 'center', INK); y += 36;
+  for (const r of sm.reviews) { txt(r, W / 2, y, 17, '#ffe9a8', 'center'); y += 24; }
+  button(W / 2 - 250, H - 90, 230, 52, '▶ Jeszcze raz (Enter)', startGame, true); button(W / 2 + 20, H - 90, 230, 52, 'Menu (Esc)', () => { mode = 'menu'; });
+}
+
+/* ---------- pętla ---------- */
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt);
+  audioUpdate();
+  ctx.setTransform(DPR * scaleX, 0, 0, DPR * scaleY, 0, 0);
+  UI.buttons.length = 0;
+  ctx.clearRect(0, 0, W, H);
+  if (mode === 'menu') drawMenu(); else if (mode === 'summary') drawSummary(); else drawFlight();
+}
+requestAnimationFrame(frame);
+
+/* debug: #debug — pomaga w testach (krokowanie bez renderowania) */
+if (location.hash === '#debug') window.KAPITAN = { P, S, CONFIG, keys, pressed, update, physics, startGame, get mode() { return mode; }, get focus() { return focus; }, set diff(k) { diffKey = k; } };
+</script>
+</body>
+</html>

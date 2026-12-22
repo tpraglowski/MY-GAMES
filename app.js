@@ -581,7 +581,7 @@ async function initPlayView(gameId) {
   actions.append(backLink, fullscreenBtn);
 
   const currentUser = getCurrentUser();
-  const canDelete = currentUser === game.addedBy || (await isCurrentUserAdmin());
+  const canDelete = !game.builtin && (currentUser === game.addedBy || (await isCurrentUserAdmin()));
 
   let categoryEditEl = null;
   if (canDelete) {
